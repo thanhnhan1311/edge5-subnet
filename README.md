@@ -181,6 +181,23 @@ pip install -r requirements-dev.txt
 pytest
 ```
 
+## Differences from the proposal
+
+- Price oracle: the proposal describes WebSocket collectors. The prototype polls each
+  venue's REST ticker once per second instead (`edge5/oracle.py`), which is simpler to
+  run and fast enough for checkpoints spaced 60 seconds apart. The median rule (3 of 4
+  venues) is unchanged.
+- Quote freshness: the proposal says a quote "wider than 10 cents" falls back to the
+  formula. The prototype measures this as Up + Down prices sitting more than 0.10 from
+  summing to 1, since Binance Prediction publishes the two sides rather than a spread.
+- Weight cadence: the proposal says once per tempo; the validator sets weights every
+  hour (`EDGE5_WEIGHTS_EVERY_S=3600`), close to one testnet tempo (360 blocks, about
+  72 minutes).
+- Only Binance Prediction odds are wired in; Polymarket odds are planned, as the
+  proposal says.
+- The ground truth, score, skill half-life, 1,000-prediction eligibility, burn rule and
+  feed match the proposal.
+
 ## Pre-existing work (disclosed under the hackathon rules)
 
 - `data/` holds BTC 5-minute market data (odds and spot price) that the founder collected
