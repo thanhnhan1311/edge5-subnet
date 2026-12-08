@@ -1,0 +1,114 @@
+import math
+import os
+import random
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from edge5 import config  # noqa: E402
+from edge5.protocol import clip_p  # noqa: E402
+from edge5.scoring import (MarketQuote, SkillTracker, choose_baseline, compute_weights,  # noqa: E402
+                           ensemble, formula_baseline, improvement)
+
+
+def test_formula_is_half_at_open():
+    assert abs(formula_baseline(100.0, 100.0, 1e-4, 300) - 0.5) < 1e-9
+
+
+def test_formula_moves_with_price():
+    up = formula_baseline(100.2, 100.0, 1e-4, 60)
+    down = formula_baseline(99.8, 100.0, 1e-4, 60)
+    assert up > 0.5 > down
+    assert abs(up - (1 - down)) < 1e-6
+
+
+def test_copying_baseline_scores_zero():
+    for y in (0, 1):
+        assert improvement(0.63, 0.63, y) == 0.0
+
+
+def test_improvement_sign():
+    assert improvement(0.8, 0.6, 1) > 0
+    assert improvement(0.8, 0.6, 0) < 0
+
+
+def test_clip_and_missing():
+    assert clip_p(1.5) == config.P_MAX
+    assert clip_p(-1) == config.P_MIN
+    assert clip_p("nope") == config.MISSING_P
+    assert clip_p(float("nan")) == config.MISSING_P
+
+
+def test_market_baseline_preferred_when_fresh_and_tight():
+    q = MarketQuote(p_up=0.7, ts=100.0, overround=0.02)
+    assert choose_baseline(q, 102.0, 0.55) == (0.7, "market")
+
+
+def test_formula_fallback_when_stale_or_wide():
+    stale = MarketQuote(p_up=0.7, ts=100.0, overround=0.02)
+    wide = MarketQuote(p_up=0.7, ts=101.0, overround=0.25)
+    assert choose_baseline(stale, 100.0 + config.MARKET_MAX_AGE_S + 1, 0.55) == (0.55, "formula")
+    assert choose_baseline(wide, 102.0, 0.55) == (0.55, "formula")
+    assert choose_baseline(None, 102.0, 0.55) == (0.55, "formula")
+
+
+def test_weights_burn_when_nobody_has_skill():
+    t = SkillTracker(half_life=100)
+    for _ in range(50):
+        t.update("a", -0.01)
+        t.update("b", 0.0)
+    w = compute_weights({1: "a", 2: "b"}, t, burn_uid=0, min_scored=10)
+    assert w == {0: 1.0}
+
+
+def test_weights_need_eligibility():
+    t = SkillTracker(half_life=100)
+    for _ in range(5):
+        t.update("a", 0.05)
+    assert compute_weights({1: "a"}, t, burn_uid=0, min_scored=10) == {0: 1.0}
+    for _ in range(10):
+        t.update("a", 0.05)
+    assert compute_weights({1: "a"}, t, burn_uid=0, min_scored=10) == {1: 1.0}
+
+
+def test_weights_proportional_to_positive_skill():
+    t = SkillTracker(half_life=10)
+    for _ in range(200):
+        t.update("good", 0.02)
+        t.update("better", 0.06)
+        t.update("bad", -0.05)
+    w = compute_weights({1: "good", 2: "better", 3: "bad"}, t, burn_uid=0, min_scored=10)
+    assert set(w) == {1, 2}
+    assert math.isclose(w[2] / w[1], 3.0, rel_tol=1e-6)
+    assert math.isclose(sum(w.values()), 1.0)
+
+
+def test_random_miners_do_not_get_lucky():
+    """Sybil lottery: random guessers against a calibrated baseline almost never
+    end with positive skill after 1,000 predictions."""
+    rng = random.Random(1)
+    positive = 0
+    for _ in range(200):
+        t = SkillTracker(half_life=1440)
+        for _ in range(1000):
+            b = rng.uniform(0.2, 0.8)
+            y = int(rng.random() < b)          # baseline is calibrated
+            t.update("r", improvement(rng.uniform(0.01, 0.99), b, y))
+        positive += t.skill("r")[0] > 0
+    assert positive == 0
+
+
+def test_ensemble_falls_back_to_baseline():
+    assert ensemble({1: 0.9}, {}, 0.4) == 0.4
+    assert math.isclose(ensemble({1: 0.8, 2: 0.6}, {1: 0.75, 2: 0.25}, 0.4), 0.75)
+
+
+def test_tracker_persists(tmp_path):
+    p = tmp_path / "skills.json"
+    t = SkillTracker(str(p), half_life=10)
+    t.update("a", 0.1)
+    t.save()
+    t2 = SkillTracker(str(p), half_life=10)
+    assert t2.skill("a") == t.skill("a")
+    t2.forget_missing(["b"])
+    assert t2.skill("a") == (0.0, 0)

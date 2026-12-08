@@ -1,0 +1,135 @@
+"""Chain adapter and validator logic against fakes (no network)."""
+import asyncio
+import json
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+bt = pytest.importorskip("bittensor")
+
+from edge5 import chain as chain_mod  # noqa: E402
+from edge5.chain import LocalChain  # noqa: E402
+from edge5.scoring import MarketQuote, SkillTracker  # noqa: E402
+from edge5.storage import Store  # noqa: E402
+from neurons.validator import Validator  # noqa: E402
+
+
+class FakeClient:
+    def __init__(self):
+        self.executed = []
+        self.subnets = SimpleNamespace(metagraph=self._metagraph)
+
+    async def _metagraph(self, netuid, commitments=True):
+        mk = lambda uid, hk, axon, vp: SimpleNamespace(uid=uid, hotkey=hk, axon=axon,  # noqa: E731
+                                                       validator_permit=vp)
+        return SimpleNamespace(owner_hotkey="5Owner", neurons=[
+            mk(0, "5Owner", None, True), mk(1, "5MinerA", "1.2.3.4:8091", False),
+            mk(2, "5MinerB", None, False)])
+
+    async def execute(self, intent, wallet):
+        self.executed.append(intent)
+        return SimpleNamespace(success=True)
+
+
+class FakeSubtensor:
+    client = None
+
+    def __init__(self, network):
+        self.network = network
+
+    def __await__(self):
+        async def connect():
+            FakeSubtensor.client = FakeSubtensor.client or FakeClient()
+            return FakeSubtensor.client
+        return connect().__await__()
+
+
+@pytest.fixture()
+def fake_bt(monkeypatch):
+    calls = []
+    FakeSubtensor.client = None
+    monkeypatch.setattr(bt, "Subtensor", FakeSubtensor)
+    monkeypatch.setattr(bt, "set_weights", lambda netuid, weights, **kw: calls.append((netuid, weights, kw)))
+    return calls
+
+
+def test_bittensor_chain_reads_metagraph_and_serves(fake_bt):
+    wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="5Owner"))
+    c = chain_mod.BittensorChain("test", 77, wallet)
+
+    async def go():
+        neurons = await c.neurons()
+        assert [n.url for n in neurons] == [None, "http://1.2.3.4:8091", None]
+        assert c.burn_uid(neurons) == 0
+        await c.serve("5.6.7.8", 8091)
+        await c.set_weights({1: 1.0})
+
+    asyncio.run(go())
+    intent = FakeSubtensor.client.executed[0]
+    assert (intent.netuid, intent.ip, intent.port) == (77, "5.6.7.8", 8091)
+    assert fake_bt == [(77, {1: 1.0}, {"wallet": wallet, "network": "test"})]
+
+
+class FakeOracle:
+    def __init__(self, prices, sigma=1e-4):
+        self.prices, self._sigma = prices, sigma
+
+    def price_at(self, ts, tol=2.0):
+        return self.prices.get(int(ts))
+
+    def sigma(self, ts):
+        return self._sigma
+
+
+class FakeOdds:
+    def __init__(self, quote=None):
+        self.quote = quote
+
+    def quote_at(self, ws, at_ts):
+        return self.quote
+
+
+def _validator(tmp_path, oracle, odds):
+    nf = tmp_path / "neurons.json"
+    nf.write_text(json.dumps({"owner_uid": 0, "neurons": [
+        {"uid": 0, "hotkey": "5Val", "url": None, "validator_permit": True},
+        {"uid": 1, "hotkey": "5A", "url": "http://a", "validator_permit": False},
+        {"uid": 2, "hotkey": "5B", "url": "http://b", "validator_permit": False}]}))
+    chain = LocalChain(str(nf), "5Val", str(tmp_path))
+    store = Store(str(tmp_path / "db.sqlite"))
+    return Validator(chain, None, oracle, odds, store, SkillTracker(half_life=10)), chain
+
+
+def test_baseline_prefers_market_then_formula_then_none(tmp_path):
+    ws = 1_000_200
+    oracle = FakeOracle({ws: 100.0, ws + 62: 100.1})
+    quote = MarketQuote(p_up=0.66, ts=ws + 61.5, overround=0.01)
+    v, _ = _validator(tmp_path, oracle, FakeOdds(quote))
+    assert v.baseline_at(ws, 100.0, ws + 62) == (0.66, "market")
+    v.odds = FakeOdds(None)
+    b, src = v.baseline_at(ws, 100.0, ws + 62)
+    assert src == "formula" and b > 0.5
+    v.oracle = FakeOracle({})
+    assert v.baseline_at(ws, 100.0, ws + 62) == (None, None)
+
+
+def test_set_weights_burns_then_pays_skill(tmp_path):
+    v, chain = _validator(tmp_path, FakeOracle({}), FakeOdds())
+
+    async def go():
+        await v.refresh_neurons()
+        assert [n.uid for n in v.miners()] == [1, 2]       # never queries itself
+        await v.set_weights()
+        assert chain.history[-1] == {0: 1.0}               # nobody eligible yet: burn
+        for _ in range(1200):
+            v.tracker.update("5A", 0.01)
+            v.tracker.update("5B", -0.01)
+        await v.set_weights()
+        assert chain.history[-1] == {1: 1.0}
+        assert v.weights == {1: 1.0}
+
+    asyncio.run(go())
