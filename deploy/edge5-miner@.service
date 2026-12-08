@@ -1,0 +1,22 @@
+# systemd template for Edge5 miners: one instance per hotkey, e.g.
+#   sudo systemctl enable --now edge5-miner@miner1
+# The instance name is the hotkey name; set each hotkey's port and model in
+# /home/ubuntu/edge5-subnet/deploy/miners.env as <HOTKEY>_PORT and <HOTKEY>_MODEL.
+[Unit]
+Description=Edge5 miner %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/edge5-subnet
+EnvironmentFile=/home/ubuntu/edge5-subnet/deploy/miners.env
+ExecStart=/bin/bash -c 'exec .venv/bin/python neurons/miner.py --network test --netuid "$NETUID" \
+  --wallet.name edge5 --wallet.hotkey %i --external-ip "$EXTERNAL_IP" \
+  --port "${%i_PORT}" --model "${%i_MODEL}"'
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

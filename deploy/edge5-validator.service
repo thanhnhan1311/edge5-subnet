@@ -1,0 +1,20 @@
+# systemd unit for the Edge5 validator. Copy to /etc/systemd/system/, edit the
+# User, paths, NETUID and wallet names, then:
+#   sudo systemctl daemon-reload && sudo systemctl enable --now edge5-validator
+[Unit]
+Description=Edge5 validator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/edge5-subnet
+ExecStart=/home/ubuntu/edge5-subnet/.venv/bin/python neurons/validator.py \
+  --network test --netuid NETUID --wallet.name edge5 --wallet.hotkey validator \
+  --state-dir /home/ubuntu/edge5-state --feed-port 8090
+Restart=always
+RestartSec=10
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
