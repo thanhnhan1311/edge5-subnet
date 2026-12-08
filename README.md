@@ -1,0 +1,196 @@
+# Edge5
+
+**A Bittensor subnet for calibrated 5-minute BTC Up/Down probabilities.**
+
+Miners publish the probability that Bitcoin closes each 5-minute UTC window above its
+opening price, five times per window. Validators score every answer against the
+market's own live odds, so copying the market or guessing earns nothing. Only real
+forecasting edge receives emissions. The subnet's product is a live, skill-weighted
+fair-probability feed for the 5-to-15-minute crypto contracts that now dominate
+prediction-market volume.
+
+Built for the 2026 Bittensor Global Hackathon, Track 1: Build a Subnet.
+Proposal: [docs/Edge5-proposal.pdf](docs/Edge5-proposal.pdf).
+
+**Live on Bittensor testnet as netuid 689**: one validator and three reference miners
+(market copier, volatility formula, random) running since December 2026.
+
+![Architecture](docs/architecture.png)
+
+## Why this subnet
+
+- Polymarket's 5-minute BTC contracts passed about $4 billion in cumulative volume
+  between their February 12, 2026 launch and July 2026
+  ([Crypto Briefing](https://cryptobriefing.com/polymarket-bitcoin-contracts-price-manipulation/)).
+- 5-to-15-minute contracts are more than half of crypto trading on Polymarket and Kalshi,
+  about $70 million a day combined
+  ([crypto.news](https://crypto.news/on-polymarket-and-kalshi-five-minute-crypto-bets-now-dominate-prediction-flows/)).
+- Existing forecasting subnets forecast price levels (Precog, SN55) or price paths
+  (Synth, SN50). Edge5 forecasts the exact quantity these contracts settle on, and pays
+  only for beating the market.
+
+## How it works
+
+| Step | What happens |
+| --- | --- |
+| Windows | UTC-aligned 5-minute windows, 288 a day |
+| Checkpoints | At 0, 60, 120, 180 and 240 s after open, the validator POSTs a signed request to every miner |
+| Answer | `{"p_up": 0.64}` within 2 seconds; late, missing or malformed answers count as 0.5; values clipped to [0.01, 0.99] |
+| Baseline | Market-implied P(up) at the deadline from Binance Prediction's 5-minute market; falls back to a volatility fair value `Φ(ln(S_t/S_open) / (σ·√(T−t)))` when the quote is stale (>5 s) or its Up and Down prices sit more than 10 cents from summing to 1 |
+| Ground truth | Median BTC spot across Binance, Coinbase, OKX and Kraken (needs 3 of 4); flat windows are voided |
+| Score | `s = (b − y)² − (p − y)²`, the Brier improvement over the baseline |
+| Skill | EMA of `s` per hotkey, half-life 1,440 predictions (one day) |
+| Weights | `max(0, skill)` over miners with ≥1,000 scored predictions; all weight to the burn uid when nobody beats the market |
+| Feed | Skill-weighted ensemble per checkpoint, published after its deadline: live for API-key holders, delayed one window for everyone else |
+
+### Robustness
+
+| Attack | Defense |
+| --- | --- |
+| Copy the market odds | Scores exactly zero by construction |
+| Sybil lottery (many hotkeys guessing extremes) | Brier punishes confident misses; weight needs 1,000+ predictions; in the replay, 0 of 1,000 random miners ended positive |
+| Copy other miners | Answers go only to validators; the ensemble is published after the deadline and is stale by the next checkpoint |
+| Different answers to different validators | Yuma consensus clips each miner to the stake-weighted median across validators |
+| Answer only when confident | Missing answers count as 0.5, which loses to the baseline once price moves |
+| Late answers with extra information | 2 s deadline, and the baseline is priced at that deadline |
+| Push the reference price | Median of four venues; the market baseline is shared by all miners, so moving it lifts no one above anyone else |
+| Validators copying weights | Commit-reveal for weights (`bt.set_weights` handles it) |
+
+## Evidence: replay on 8 days of real markets
+
+The scoring rule was replayed on 1,913 real 5-minute BTC rounds from Binance Prediction
+(November 28 to December 5, 2026; 9,398 checkpoint predictions).
+
+| Miner | Brier | Skill vs formula | Skill vs market (Edge5 baseline) |
+| --- | --- | --- | --- |
+| Market copier | 0.174 | +4.0% | 0.0% |
+| Blend: half formula, half market | 0.175 | +3.4% | −0.6% |
+| Formula only | 0.181 | 0.0% | −4.2% |
+| Momentum (formula ± 0.05 by 60 s return) | 0.182 | −0.5% | −4.7% |
+| Always 0.5 | 0.250 | −37.9% | −43.6% |
+| Random guesser | 0.329 | −81.5% | −89.0% |
+
+Market odds beat the formula by 4%, rising to 13% at the 4-minute checkpoint, which is why
+the market, not the formula, is the baseline. Reproduce it:
+
+```bash
+pip install -r requirements-dev.txt
+python scripts/replay.py data/ticks.csv.gz data/rounds.csv
+```
+
+## Quick start: a whole network on your laptop (no chain, no internet)
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python scripts/local_demo.py --minutes 6
+```
+
+This starts one validator and four miners as separate processes talking signed HTTP on
+localhost, with 30-second windows on a synthetic price. Watch http://127.0.0.1:8090.
+A typical result:
+
+```
+uid  miner           skill  scored  weight
+  4  skilled       0.00601      50   1.000
+  1  market       -0.00393      50   0.000
+  2  formula      -0.01481      50   0.000
+  3  random       -0.09041      50   0.000
+```
+
+The `skilled` miner exists only in the demo: it sees a noisy hint of the synthetic future,
+to prove that genuine skill receives weight. The market copier lands just below zero
+because the validator prices its baseline at the deadline, a moment after the copier read
+the market. Exact numbers vary from run to run.
+
+## Run on Bittensor testnet
+
+Step-by-step commands are in [docs/DEPLOY_TESTNET.md](docs/DEPLOY_TESTNET.md). In short:
+
+```bash
+python scripts/doctor.py --network test --netuid <NETUID> --wallet.name edge5 --wallet.hotkey validator
+
+python neurons/validator.py --network test --netuid <NETUID> \
+    --wallet.name edge5 --wallet.hotkey validator --feed-port 8090
+
+python neurons/miner.py --network test --netuid <NETUID> \
+    --wallet.name edge5 --wallet.hotkey miner1 --port 8091 \
+    --external-ip <PUBLIC_IP> --model market
+```
+
+## Write your own miner
+
+Any function that takes a `PredictRequest` and returns a probability works:
+
+```python
+# my_strategy.py
+from edge5.protocol import PredictRequest
+
+def predict(req: PredictRequest) -> float:
+    return 0.5   # your model here
+```
+
+```bash
+python neurons/miner.py ... --model my_strategy:predict
+```
+
+Your model runs only on your machine. See `examples/my_model.py`.
+
+Built-in models: `market` (the reference miner: returns the baseline), `formula`,
+`random`.
+
+## Feed API (served by each validator)
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /api/feed?key=...` | Latest ensemble probabilities; live with a valid key (`--feed-keys`), else delayed one window |
+| `GET /api/leaderboard` | Each miner's skill, scored predictions and weight |
+| `GET /api/skills` | Skill snapshots over time |
+| `GET /` | Dashboard |
+
+## Repository layout
+
+```
+edge5/        protocol, scoring, price oracle, odds adapter, chain adapter, storage, feed
+neurons/      validator.py, miner.py
+scripts/      local_demo.py, replay.py, doctor.py
+tests/        scoring, signed-request auth, chain adapter and validator logic
+data/         recorded market data used by the replay
+deploy/       systemd units
+docs/         deployment guide and figures
+examples/     template for a private miner model
+```
+
+## Networking and chain
+
+Edge5 uses the Bittensor v11 SDK, which talks to the chain only. Miner and validator
+traffic is plain HTTP authenticated with Bittensor's `btauth/1` signed-request headers:
+each request is signed by the validator's hotkey, bound to the receiving miner's hotkey,
+fresh within 10 seconds and replay-protected. Miners answer only hotkeys that hold a
+validator permit on the subnet.
+
+## Configuration
+
+Every constant in `edge5/config.py` can be overridden with an `EDGE5_<NAME>` environment
+variable (the local demo uses this to shrink windows to 30 seconds).
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+## Pre-existing work (disclosed under the hackathon rules)
+
+- `data/` holds BTC 5-minute market data (odds and spot price) that the founder collected
+  from Binance Prediction's public API before the hackathon. It is used only for the
+  evidence replay.
+- The request and parsing logic in `edge5/odds.py` is adapted from the founder's earlier
+  data collector.
+- Everything else (protocol, validator, miners, scoring, oracle, feed, tests) is new work
+  for this hackathon.
+
+## License
+
+MIT
