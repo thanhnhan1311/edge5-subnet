@@ -12,7 +12,7 @@ localhost, on a synthetic BTC price with 30-second windows:
 uid 0 is the validator and the subnet owner, so it is the burn uid.
 Open http://127.0.0.1:8090 while it runs to watch the dashboard.
 
-  python scripts/local_demo.py --minutes 8
+  python scripts/local_demo.py --minutes 12
 """
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def make_wallet(path: str, name: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--minutes", type=float, default=8.0)
+    ap.add_argument("--minutes", type=float, default=12.0)
     ap.add_argument("--feed-port", type=int, default=8090)
     ap.add_argument("--seed", type=int, default=random.randint(1, 10**6))
     args = ap.parse_args()
@@ -100,13 +100,14 @@ def main():
     rows = []
     if os.path.exists(db):
         con = sqlite3.connect(db)
-        rows = con.execute("SELECT uid, ema, n, weight FROM skills WHERE ts=(SELECT MAX(ts) FROM skills) "
-                           "ORDER BY ema DESC").fetchall()
+        rows = con.execute("SELECT uid, ema, edge, n, weight FROM skills "
+                           "WHERE ts=(SELECT MAX(ts) FROM skills) ORDER BY ema DESC").fetchall()
         windows = con.execute("SELECT COUNT(*), SUM(voided) FROM windows").fetchone()
         print(f"\nWindows closed: {windows[0]} (voided: {windows[1] or 0})")
-    print(f"{'uid':>3}  {'miner':<10} {'skill':>10} {'scored':>7} {'weight':>7}")
-    for uid, ema, n, w in rows:
-        print(f"{uid:>3}  {names.get(uid, '?'):<10} {ema:>10.5f} {n:>7} {w:>7.3f}")
+    print(f"{'uid':>3}  {'miner':<10} {'skill':>10} {'edge':>10} {'scored':>7} {'weight':>7}")
+    for uid, ema, edge, n, w in rows:
+        edge_s = f"{edge:>10.5f}" if edge is not None else f"{'':>10}"
+        print(f"{uid:>3}  {names.get(uid, '?'):<10} {ema:>10.5f} {edge_s} {n:>7} {w:>7.3f}")
     wpath = os.path.join(state, "weights.json")
     if os.path.exists(wpath):
         print("Last weights set:", open(wpath).read().replace("\n", " "))
