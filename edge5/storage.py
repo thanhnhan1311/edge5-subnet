@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Optional
 
+from . import config
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS predictions (
   window_start INTEGER, checkpoint INTEGER, uid INTEGER, hotkey TEXT,
@@ -75,8 +77,17 @@ class Store:
         return [dict(zip(keys, r)) for r in rows]
 
     def skill_history(self, limit: int = 2000) -> list[dict]:
-        rows = self._query("SELECT ts, uid, ema FROM skills ORDER BY ts DESC LIMIT ?", (limit,))
-        return [{"ts": t, "uid": u, "skill": e} for t, u, e in reversed(rows)]
+        rows = self._query("SELECT ts, uid, ema, n, edge FROM skills ORDER BY ts DESC LIMIT ?",
+                           (limit,))
+        # Rows written before the edge column hold the raw EMA, which starts at zero and
+        # understates skill early on; bias-correct them so the chart has no jump.
+        r = 0.5 ** (1.0 / config.HALF_LIFE_PREDICTIONS)
+        out = []
+        for t, u, e, n, edge in reversed(rows):
+            if edge is None and n:
+                e = e / (1.0 - r ** n)
+            out.append({"ts": t, "uid": u, "skill": e})
+        return out
 
     def window_rows(self, ws: int) -> tuple[Optional[tuple], list[tuple], list[tuple]]:
         win = self._query("SELECT open, close, y, voided FROM windows WHERE window_start=?", (ws,))
