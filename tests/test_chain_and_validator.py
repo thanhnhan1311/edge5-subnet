@@ -1,6 +1,7 @@
 """Chain adapter and validator logic against fakes (no network)."""
 import asyncio
 import json
+import math
 import os
 import sys
 from types import SimpleNamespace
@@ -133,3 +134,28 @@ def test_set_weights_burns_then_pays_skill(tmp_path):
         assert v.weights == {1: 1.0}
 
     asyncio.run(go())
+
+
+def test_rebuild_tracker_replays_stored_scores(tmp_path):
+    from neurons.validator import rebuild_tracker
+    from edge5.scoring import improvement
+    store = Store(str(tmp_path / "r.sqlite"))
+    live = SkillTracker(half_life=10)
+    for k in range(20):
+        ws = 1_000_000 + 300 * k
+        y = k % 2
+        rows = []
+        for c, b in ((0, 0.5), (60, 0.6)):
+            store.add_checkpoint(ws, c, b, "market", b)
+            preds = [(1, "5A", 0.7, True), (2, "5B", 0.3, True)]
+            store.add_predictions(ws, c, preds)
+            rows.append((b, preds))
+        store.add_window(ws, 100.0, 101.0 if y else 99.0, y, False)
+        for b, preds in rows:
+            for _uid, hk, p, _ok in preds:
+                live.update(hk, improvement(p, b, y))
+    store.add_window(2_000_000, 100.0, 100.0, None, True)      # voided windows are skipped
+    rebuilt = SkillTracker(half_life=10)
+    assert rebuild_tracker(rebuilt, store) == 80
+    for hk in ("5A", "5B"):
+        assert all(math.isclose(a, b, rel_tol=1e-12) for a, b in zip(rebuilt.stats(hk), live.stats(hk)))

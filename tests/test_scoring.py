@@ -112,3 +112,47 @@ def test_tracker_persists(tmp_path):
     assert t2.skill("a") == t.skill("a")
     t2.forget_missing(["b"])
     assert t2.skill("a") == (0.0, 0)
+
+
+def test_standard_error_matches_plain_mean_for_long_half_life():
+    """With a very long half-life the EMA is a plain mean, so se = sd / sqrt(n)."""
+    t = SkillTracker(half_life=10**9)
+    xs = [0.1, -0.1] * 200
+    for x in xs:
+        t.update("a", x)
+    mean, se, n = t.stats("a")
+    assert n == 400 and abs(mean) < 1e-6
+    assert math.isclose(se, 0.1 / math.sqrt(400), rel_tol=1e-3)
+
+
+def test_noise_level_skill_is_not_paid():
+    """A copier-like miner whose scores are pure noise around zero can drift slightly
+    positive; the lower confidence bound keeps it from being paid."""
+    rng = random.Random(7)
+    paid = 0
+    for _ in range(100):
+        t = SkillTracker(half_life=1440)
+        for _ in range(1700):
+            t.update("noise", rng.gauss(0.0, 0.05))
+        paid += compute_weights({1: "noise"}, t, burn_uid=0, min_scored=1000) != {0: 1.0}
+    assert paid <= 5          # about 2% expected at z = 2
+
+
+def test_real_edge_is_paid():
+    rng = random.Random(8)
+    t = SkillTracker(half_life=1440)
+    for _ in range(1700):
+        t.update("good", rng.gauss(0.01, 0.05))
+        t.update("noise", rng.gauss(0.0, 0.05))
+    w = compute_weights({1: "good", 2: "noise"}, t, burn_uid=0, min_scored=1000)
+    assert w.get(1, 0) > 0.5
+
+
+def test_old_state_without_second_moment_needs_rebuild(tmp_path):
+    p = tmp_path / "skills.json"
+    p.write_text('{"a": {"ema": 0.001, "n": 1500}}')
+    t = SkillTracker(str(p))
+    assert t.needs_rebuild
+    t.reset()
+    t.update("a", 0.0)
+    assert not t.needs_rebuild
