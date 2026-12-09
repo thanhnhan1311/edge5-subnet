@@ -42,6 +42,18 @@ async def sleep_until(ts: float) -> None:
         await asyncio.sleep(delay)
 
 
+def rebuild_tracker(tracker: SkillTracker, store: Store) -> int:
+    """Re-score every stored prediction, e.g. after the tracker gains a new statistic."""
+    tracker.reset()
+    count = 0
+    for hk, p, b, y in store.scored_history():
+        tracker.update(hk, improvement(p, b, y))
+        count += 1
+    tracker.save()
+    log.info("rebuilt skill tracker from %d stored predictions", count)
+    return count
+
+
 class Validator:
     def __init__(self, chain, wallet, oracle, odds, store: Store, tracker: SkillTracker,
                  burn_uid: int | None = None):
@@ -86,8 +98,8 @@ class Validator:
         self.weights = {u: w for u, w in weights.items() if u != self.burn}
         rows = []
         for uid, hk in uid_hotkeys.items():
-            ema, n = self.tracker.skill(hk)
-            rows.append((uid, hk, ema, n, weights.get(uid, 0.0)))
+            mean, _se, n = self.tracker.stats(hk)       # bias-corrected skill
+            rows.append((uid, hk, mean if n else 0.0, n, weights.get(uid, 0.0), self.tracker.edge(hk)))
         self.store.add_skills(rows)
         try:
             await self.chain.set_weights(weights)
@@ -224,6 +236,8 @@ async def amain(args) -> None:
         odds = BinancePredictionOdds() if args.odds == "binance" else NullOdds()
     store = Store(os.path.join(args.state_dir, "edge5.sqlite"))
     tracker = SkillTracker(os.path.join(args.state_dir, "skills.json"))
+    if tracker.needs_rebuild:
+        rebuild_tracker(tracker, store)
     v = Validator(chain, wallet, oracle, odds, store, tracker, burn_uid=args.burn_uid)
     tasks = [oracle.run(), odds.run(), v.run()]
     if args.feed_port:
