@@ -136,8 +136,8 @@ window 2026-12-20T08:15:00Z closed UP (97352.61 -> 97391.05)
 ```
 
 Miners become eligible after 1,000 scored predictions, about 17 hours. With the three
-reference miners nobody beats the market, so the weight goes to the burn uid. That is the
-intended behavior: only a miner with real edge earns.
+reference miners nobody beats the market by more than two standard errors, so the weight
+goes to the burn uid. That is the intended behavior: only a miner with real edge earns.
 
 ## Troubleshooting
 
