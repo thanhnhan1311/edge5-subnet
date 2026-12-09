@@ -39,8 +39,8 @@ Proposal: [docs/Edge5-proposal.pdf](docs/Edge5-proposal.pdf).
 | Baseline | Market-implied P(up) at the deadline from Binance Prediction's 5-minute market; falls back to a volatility fair value `Φ(ln(S_t/S_open) / (σ·√(T−t)))` when the quote is stale (>5 s) or its Up and Down prices sit more than 10 cents from summing to 1 |
 | Ground truth | Median BTC spot across Binance, Coinbase, OKX and Kraken (needs 3 of 4); flat windows are voided |
 | Score | `s = (b − y)² − (p − y)²`, the Brier improvement over the baseline |
-| Skill | EMA of `s` per hotkey, half-life 1,440 predictions (one day) |
-| Weights | `max(0, skill)` over miners with ≥1,000 scored predictions; all weight to the burn uid when nobody beats the market |
+| Skill | EMA of `s` per hotkey, half-life 1,440 predictions (one day), bias-corrected, with a standard error from an EMA of `s²` |
+| Weights | `max(0, skill − 2·SE)` over miners with ≥1,000 scored predictions, normalized; all weight to the burn uid when no miner's edge is clearly above zero |
 | Feed | Skill-weighted ensemble per checkpoint, published after its deadline: live for API-key holders, delayed one window for everyone else |
 
 ### Robustness
@@ -48,6 +48,7 @@ Proposal: [docs/Edge5-proposal.pdf](docs/Edge5-proposal.pdf).
 | Attack | Defense |
 | --- | --- |
 | Copy the market odds | Scores exactly zero by construction |
+| Get paid for luck (a copier or formula miner drifting slightly positive) | Weight uses the lower bound `skill − 2·SE`. On the replay's formula-vs-market scores, 2·SE is about 0.004 at 1,700 predictions, far above the +0.0007 drift seen on testnet |
 | Sybil lottery (many hotkeys guessing extremes) | Brier punishes confident misses; weight needs 1,000+ predictions; in the replay, 0 of 1,000 random miners ended positive |
 | Copy other miners | Answers go only to validators; the ensemble is published after the deadline and is stale by the next checkpoint |
 | Different answers to different validators | Yuma consensus clips each miner to the stake-weighted median across validators |
@@ -83,7 +84,7 @@ python scripts/replay.py data/ticks.csv.gz data/rounds.csv
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python scripts/local_demo.py --minutes 6
+python scripts/local_demo.py --minutes 12
 ```
 
 This starts one validator and four miners as separate processes talking signed HTTP on
@@ -91,15 +92,17 @@ localhost, with 30-second windows on a synthetic price. Watch http://127.0.0.1:8
 A typical result:
 
 ```
-uid  miner           skill  scored  weight
-  4  skilled       0.00601      50   1.000
-  1  market       -0.00393      50   0.000
-  2  formula      -0.01481      50   0.000
-  3  random       -0.09041      50   0.000
+uid  miner           skill       edge  scored  weight
+  4  skilled       0.09424    0.05859     110   1.000
+  1  market       -0.00530   -0.02129     110   0.000
+  2  formula      -0.02821   -0.04893     110   0.000
+  3  random       -0.19103   -0.26115     110   0.000
 ```
 
 The `skilled` miner exists only in the demo: it sees a noisy hint of the synthetic future,
-to prove that genuine skill receives weight. The market copier lands just below zero
+to prove that genuine skill receives weight. `edge` is skill minus two standard errors,
+the number weights are based on. Midway through this run the market copier's skill was
++0.0047 while its edge was −0.0138, so it was not paid. The copier hovers around zero
 because the validator prices its baseline at the deadline, a moment after the copier read
 the market. Exact numbers vary from run to run.
 
@@ -195,6 +198,10 @@ pytest
   72 minutes).
 - Only Binance Prediction odds are wired in; Polymarket odds are planned, as the
   proposal says.
+- Added after the proposal: weights use the lower confidence bound `skill − 2·SE`
+  instead of `skill`. On testnet (December 9) the formula miner's skill drifted to
+  +0.0007, inside the noise, and the old rule gave it all the weight. The validator
+  rebuilds the new statistic from its SQLite history on first start, so no data is lost.
 - The ground truth, score, skill half-life, 1,000-prediction eligibility, burn rule and
   feed match the proposal.
 
