@@ -156,3 +156,13 @@ def test_old_state_without_second_moment_needs_rebuild(tmp_path):
     t.reset()
     t.update("a", 0.0)
     assert not t.needs_rebuild
+
+
+def test_skill_history_bias_corrects_old_rows(tmp_path):
+    from edge5.storage import Store
+    st = Store(str(tmp_path / "h.sqlite"))
+    st.add_skills([(1, "a", 0.001, 1440, 0.0)])            # old-style row: raw EMA, no edge
+    st.add_skills([(1, "a", 0.002, 1500, 0.0, -0.001)])    # new row: already corrected
+    h = st.skill_history()
+    assert math.isclose(h[0]["skill"], 0.002, rel_tol=1e-9)   # 0.001 / (1 - 0.5)
+    assert h[1]["skill"] == 0.002
