@@ -30,6 +30,7 @@ MISSING_P = 0.5                                            # late, missing or ma
 HALF_LIFE_PREDICTIONS = _env("HALF_LIFE", 1440, int)       # one day of predictions
 MIN_SCORED = _env("MIN_SCORED", 1000, int)                 # about 17 hours before any weight
 WEIGHTS_EVERY_S = _env("WEIGHTS_EVERY_S", 3600, int)       # set weights hourly
+EDGE_Z = _env("EDGE_Z", 2.0, float)                        # pay only skill this many standard errors above 0
 
 # Baseline
 MARKET_MAX_AGE_S = _env("MARKET_MAX_AGE_S", 5.0, float)    # older quotes fall back to the formula

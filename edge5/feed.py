@@ -55,11 +55,12 @@ DASHBOARD_HTML = """<!doctype html>
  svg{background:#fff;border:1px solid #e6e9ee;border-radius:8px}
 </style></head><body>
 <h1>Edge5: BTC 5-minute probability subnet</h1>
-<p class="sub">Miners are scored by Brier improvement over the live market odds. Skill above zero earns weight;
-otherwise emission goes to the burn uid. Updates every 30 s.</p>
+<p class="sub">Miners are scored by Brier improvement over the live market odds. Weight goes only to an edge
+that is clearly above zero (skill minus two standard errors); otherwise emission goes to the burn uid.
+Updates every 30 s.</p>
 <h2>Leaderboard</h2>
 <table id="lb"><thead><tr><th>UID</th><th>Hotkey</th><th class="num">Skill</th>
-<th class="num">Scored</th><th class="num">Weight</th></tr></thead><tbody></tbody></table>
+<th class="num">Edge (lower bound)</th><th class="num">Scored</th><th class="num">Weight</th></tr></thead><tbody></tbody></table>
 <h2>Skill over time</h2>
 <svg id="chart" viewBox="0 0 940 260" width="100%"></svg>
 <h2>Ensemble feed (public, delayed one window)</h2>
@@ -72,6 +73,7 @@ async function load(){
  const lb=await (await fetch('/api/leaderboard')).json();
  document.querySelector('#lb tbody').innerHTML=lb.miners.map(m=>`<tr><td>${m.uid}</td>
   <td class="muted">${m.hotkey.slice(0,10)}…</td><td class="num ${cls(m.skill)}">${fmt(m.skill*1e3,3)}e-3</td>
+  <td class="num ${cls(m.edge)}">${m.edge==null?'':fmt(m.edge*1e3,3)+'e-3'}</td>
   <td class="num">${m.scored}${m.scored<lb.min_scored?' <span class=muted>(not yet eligible)</span>':''}</td>
   <td class="num">${fmt(m.weight,3)}</td></tr>`).join('');
  const fd=await (await fetch('/api/feed')).json();

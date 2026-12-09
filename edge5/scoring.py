@@ -4,8 +4,9 @@
         Phi( ln(S_t / S_open) / (sigma * sqrt(T_close - t)) )
     s = (b - y)^2 - (p - y)^2          (Brier improvement over the baseline)
     skill = exponential moving average of s per hotkey (half-life in predictions)
-    weight_i = max(0, skill_i) over eligible miners; all weight to the burn uid
-               when no eligible miner has positive skill.
+    edge  = skill - z * standard_error(skill)   (a one-sided lower confidence bound)
+    weight_i = max(0, edge_i) over eligible miners, normalized; all weight to the burn
+               uid when no eligible miner has an edge clearly above zero.
 """
 from __future__ import annotations
 
@@ -59,7 +60,11 @@ def improvement(p: float, b: float, y: int) -> float:
 
 
 class SkillTracker:
-    """EMA of score per hotkey, persisted as JSON so restarts keep history."""
+    """EMA of score (and of score squared) per hotkey, persisted as JSON.
+
+    The EMA starts at zero, so the mean is bias-corrected by 1 - r**n. The standard error
+    treats scores as independent with the EMA's weights: se = sd * sqrt(sum w^2) / sum w.
+    """
 
     def __init__(self, path: Optional[str] = None, half_life: Optional[int] = None):
         self.path = path
@@ -70,14 +75,46 @@ class SkillTracker:
             with open(path) as f:
                 self.state = json.load(f)
 
+    @property
+    def needs_rebuild(self) -> bool:
+        """True for state saved before the second moment was tracked."""
+        return any("ema2" not in st for st in self.state.values())
+
+    def reset(self) -> None:
+        self.state = {}
+
     def update(self, hotkey: str, s: float) -> None:
-        st = self.state.setdefault(hotkey, {"ema": 0.0, "n": 0})
-        st["ema"] = (1.0 - self.alpha) * st["ema"] + self.alpha * s
+        st = self.state.setdefault(hotkey, {"ema": 0.0, "ema2": 0.0, "n": 0})
+        a = self.alpha
+        st["ema"] = (1.0 - a) * st["ema"] + a * s
+        st["ema2"] = (1.0 - a) * st.get("ema2", 0.0) + a * s * s
         st["n"] += 1
 
     def skill(self, hotkey: str) -> tuple[float, int]:
         st = self.state.get(hotkey)
         return (st["ema"], st["n"]) if st else (0.0, 0)
+
+    def stats(self, hotkey: str) -> tuple[float, float, int]:
+        """(bias-corrected mean score, its standard error, number of scores)."""
+        st = self.state.get(hotkey)
+        if not st or st["n"] == 0:
+            return 0.0, float("inf"), 0
+        n, a = st["n"], self.alpha
+        r = 1.0 - a
+        norm = 1.0 - r ** n                       # sum of EMA weights
+        mean = st["ema"] / norm
+        var = max(0.0, st.get("ema2", 0.0) / norm - mean * mean)
+        if a >= 1.0:
+            ratio = 1.0
+        else:
+            ratio = a * math.sqrt((1.0 - r ** (2 * n)) / (1.0 - r * r)) / norm
+        return mean, math.sqrt(var) * ratio, n
+
+    def edge(self, hotkey: str, z: Optional[float] = None) -> float:
+        """Lower confidence bound on skill: mean - z * standard error."""
+        z = config.EDGE_Z if z is None else z
+        mean, se, n = self.stats(hotkey)
+        return mean - z * se if n else 0.0
 
     def forget_missing(self, live_hotkeys) -> None:
         """Drop hotkeys that are no longer registered, so a re-registered uid starts fresh."""
@@ -96,14 +133,19 @@ class SkillTracker:
 
 
 def compute_weights(uid_hotkeys: dict[int, str], tracker: SkillTracker, burn_uid: int,
-                    min_scored: Optional[int] = None) -> dict[int, float]:
-    """Normalized weights from positive skill of eligible miners, or all to burn_uid."""
+                    min_scored: Optional[int] = None, z: Optional[float] = None) -> dict[int, float]:
+    """Normalized weights from the positive edge of eligible miners, or all to burn_uid.
+
+    A miner is paid only when its skill sits z standard errors above zero, so a
+    market copier or formula miner that drifts slightly positive by luck is not paid.
+    """
     min_scored = config.MIN_SCORED if min_scored is None else min_scored
     raw = {}
     for uid, hk in uid_hotkeys.items():
-        ema, n = tracker.skill(hk)
-        if n >= min_scored and ema > 0:
-            raw[uid] = ema
+        _, n = tracker.skill(hk)
+        e = tracker.edge(hk, z)
+        if n >= min_scored and e > 0:
+            raw[uid] = e
     total = sum(raw.values())
     if total <= 0:
         return {burn_uid: 1.0}

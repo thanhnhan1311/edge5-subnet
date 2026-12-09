@@ -77,7 +77,7 @@ class SkilledSyntheticModel:
     that is right `accuracy` of the time. The lean is largest when the market is unsure
     (p near 0.5) and fades near 0 or 1. Proves that real skill receives weight."""
 
-    def __init__(self, path: SyntheticPricePath, odds, accuracy: float = 0.8, lean: float = 0.15):
+    def __init__(self, path: SyntheticPricePath, odds, accuracy: float = 0.9, lean: float = 0.3):
         self.path, self.odds, self.accuracy, self.lean = path, odds, accuracy, lean
         self.background = []
 

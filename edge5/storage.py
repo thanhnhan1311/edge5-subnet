@@ -16,7 +16,7 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 CREATE TABLE IF NOT EXISTS windows (
   window_start INTEGER PRIMARY KEY, open REAL, close REAL, y INTEGER, voided INTEGER);
 CREATE TABLE IF NOT EXISTS skills (
-  ts REAL, uid INTEGER, hotkey TEXT, ema REAL, n INTEGER, weight REAL);
+  ts REAL, uid INTEGER, hotkey TEXT, ema REAL, n INTEGER, weight REAL, edge REAL);
 """
 
 
@@ -26,6 +26,9 @@ class Store:
         self.lock = threading.Lock()
         with self.lock:
             self.conn.executescript(SCHEMA)
+            cols = [r[1] for r in self.conn.execute("PRAGMA table_info(skills)")]
+            if "edge" not in cols:             # databases created before the edge column
+                self.conn.execute("ALTER TABLE skills ADD COLUMN edge REAL")
             self.conn.commit()
 
     def _exec(self, sql: str, rows) -> None:
@@ -50,10 +53,11 @@ class Store:
         self._exec("INSERT OR REPLACE INTO windows VALUES (?,?,?,?,?)",
                    [(ws, open_px, close_px, y, int(voided))])
 
-    def add_skills(self, rows: list[tuple[int, str, float, int, float]]) -> None:
+    def add_skills(self, rows: list[tuple]) -> None:
+        """rows: (uid, hotkey, ema, n, weight) or (uid, hotkey, ema, n, weight, edge)."""
         now = time.time()
-        self._exec("INSERT INTO skills VALUES (?,?,?,?,?,?)",
-                   [(now, uid, hk, ema, n, w) for uid, hk, ema, n, w in rows])
+        self._exec("INSERT INTO skills (ts, uid, hotkey, ema, n, weight, edge) VALUES (?,?,?,?,?,?,?)",
+                   [(now, *r[:5], r[5] if len(r) > 5 else None) for r in rows])
 
     def latest_checkpoints(self, before_ts: float, limit: int = 20) -> list[dict]:
         rows = self._query(
@@ -65,9 +69,9 @@ class Store:
 
     def latest_skills(self) -> list[dict]:
         rows = self._query(
-            "SELECT uid, hotkey, ema, n, weight, ts FROM skills "
+            "SELECT uid, hotkey, ema, n, weight, edge, ts FROM skills "
             "WHERE ts = (SELECT MAX(ts) FROM skills) ORDER BY ema DESC")
-        keys = ("uid", "hotkey", "skill", "scored", "weight", "ts")
+        keys = ("uid", "hotkey", "skill", "scored", "weight", "edge", "ts")
         return [dict(zip(keys, r)) for r in rows]
 
     def skill_history(self, limit: int = 2000) -> list[dict]:
@@ -80,3 +84,15 @@ class Store:
         preds = self._query("SELECT checkpoint, uid, hotkey, p FROM predictions WHERE window_start=?",
                             (ws,))
         return (win[0] if win else None), cps, preds
+
+    def scored_history(self):
+        """Yield (hotkey, p, baseline, y) in the order the validator scored them."""
+        wins = self._query("SELECT window_start, y FROM windows "
+                           "WHERE voided = 0 AND y IS NOT NULL ORDER BY window_start")
+        for ws, y in wins:
+            rows = self._query(
+                "SELECT p.hotkey, p.p, c.baseline FROM predictions p JOIN checkpoints c "
+                "ON p.window_start = c.window_start AND p.checkpoint = c.checkpoint "
+                "WHERE p.window_start = ? ORDER BY p.checkpoint, p.uid", (ws,))
+            for hk, p, b in rows:
+                yield hk, p, b, y
