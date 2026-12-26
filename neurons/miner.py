@@ -10,6 +10,8 @@ Testnet (reference miner that returns the market baseline):
       --wallet.name my_miner --wallet.hotkey default --port 8091 --model market
 Your own private model:
   python neurons/miner.py ... --model my_strategy:predict
+Behind NAT (home router, WSL): forward a public TCP port to --port, for example with a
+TCP tunnel, and publish the tunnel's address with --external-ip and --external-port.
 """
 from __future__ import annotations
 
@@ -98,6 +100,9 @@ def parse_args(argv=None):
     ap.add_argument("--wallet.path", dest="wallet_path", default=None)
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--external-ip", help="public IP to publish on chain (required on testnet)")
+    ap.add_argument("--external-port", type=int, default=None,
+                    help="public port to publish on chain when it differs from --port "
+                         "(NAT port forward or TCP tunnel); default: --port")
     ap.add_argument("--no-serve", action="store_true", help="do not publish the axon on chain")
     ap.add_argument("--model", default="market",
                     help="market | formula | random | module.path:function")
@@ -123,8 +128,10 @@ async def amain(args) -> None:
         if not args.no_serve:
             if not args.external_ip:
                 sys.exit("--external-ip is required to publish the axon (or pass --no-serve)")
-            await chain.serve(args.external_ip, args.port)
-            log.info("axon published on chain: %s:%d", args.external_ip, args.port)
+            ext_port = args.external_port or args.port
+            await chain.serve(args.external_ip, ext_port)
+            log.info("axon published on chain: %s:%d (listening on :%d)",
+                     args.external_ip, ext_port, args.port)
     path = None
     if args.synthetic_seed is not None:
         path = SyntheticPricePath(args.synthetic_seed, args.synthetic_start)

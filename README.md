@@ -147,6 +147,21 @@ python neurons/miner.py --network test --netuid <NETUID> \
     --external-ip <PUBLIC_IP> --model market
 ```
 
+### Miner behind NAT (home router, WSL)
+
+The validator calls each miner at the `ip:port` it published on chain, so the miner must be
+reachable from the internet. Without a public IP, forward any public TCP port to the
+miner's local `--port` (a router port forward, or a TCP tunnel such as bore or ngrok TCP),
+then publish that public address:
+
+```bash
+python neurons/miner.py --network test --netuid 689 --wallet.name <wallet> --wallet.hotkey <hotkey> \
+    --port 8091 --external-ip <tunnel public IP> --external-port <tunnel public port> --model formula
+```
+
+Requests are signed by the validator's hotkey and bound to your miner's hotkey, so a tunnel
+does not weaken authentication. On WSL 2 the tunnel client can run inside WSL itself.
+
 ## Write your own miner
 
 Any function that takes a `PredictRequest` and returns a probability works:
