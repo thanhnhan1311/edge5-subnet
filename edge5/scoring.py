@@ -5,6 +5,9 @@
     s = (b - y)^2 - (p - y)^2          (Brier improvement over the baseline)
     skill = exponential moving average of s per hotkey (half-life in predictions)
     edge  = skill - z * standard_error(skill)   (a one-sided lower confidence bound)
+    The same score is also kept against the formula alone, s_f = (f - y)^2 - (p - y)^2,
+    and a miner's edge is the smaller of the two lower bounds: it must beat the market
+    AND the public formula. Copying either reference therefore earns nothing.
     weight_i = max(0, edge_i) over eligible miners, normalized; all weight to the burn
                uid when no eligible miner has an edge clearly above zero.
 """
@@ -14,7 +17,7 @@ import json
 import math
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Sequence
 
 from . import config
 from .protocol import clip_p
@@ -132,19 +135,29 @@ class SkillTracker:
         os.replace(tmp, self.path)
 
 
+def combined_edge(hotkey: str, tracker: SkillTracker, guards: Sequence[SkillTracker] = (),
+                  z: Optional[float] = None) -> float:
+    """Smallest lower confidence bound across the main baseline and every guard reference."""
+    return min([tracker.edge(hotkey, z)] + [g.edge(hotkey, z) for g in guards])
+
+
 def compute_weights(uid_hotkeys: dict[int, str], tracker: SkillTracker, burn_uid: int,
-                    min_scored: Optional[int] = None, z: Optional[float] = None) -> dict[int, float]:
+                    min_scored: Optional[int] = None, z: Optional[float] = None,
+                    guards: Sequence[SkillTracker] = ()) -> dict[int, float]:
     """Normalized weights from the positive edge of eligible miners, or all to burn_uid.
 
     A miner is paid only when its skill sits z standard errors above zero, so a
     market copier or formula miner that drifts slightly positive by luck is not paid.
+    With guards (skill against other public references, such as the formula), the
+    miner must also clear zero against each of them, with enough scores in each.
     """
     min_scored = config.MIN_SCORED if min_scored is None else min_scored
     raw = {}
     for uid, hk in uid_hotkeys.items():
-        _, n = tracker.skill(hk)
-        e = tracker.edge(hk, z)
-        if n >= min_scored and e > 0:
+        if any(t.skill(hk)[1] < min_scored for t in (tracker, *guards)):
+            continue
+        e = combined_edge(hk, tracker, guards, z)
+        if e > 0:
             raw[uid] = e
     total = sum(raw.values())
     if total <= 0:

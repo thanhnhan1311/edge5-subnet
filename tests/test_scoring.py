@@ -166,3 +166,25 @@ def test_skill_history_bias_corrects_old_rows(tmp_path):
     h = st.skill_history()
     assert math.isclose(h[0]["skill"], 0.002, rel_tol=1e-9)   # 0.001 / (1 - 0.5)
     assert h[1]["skill"] == 0.002
+
+
+def test_guard_reference_must_also_be_beaten():
+    main, formula = SkillTracker(half_life=100), SkillTracker(half_life=100)
+    for _ in range(50):
+        main.update("copier", 0.01)       # beats the market only because the formula does
+        formula.update("copier", 0.0)
+        main.update("real", 0.01)
+        formula.update("real", 0.005)
+    assert compute_weights({1: "copier"}, main, burn_uid=0, min_scored=10) == {1: 1.0}
+    assert compute_weights({1: "copier"}, main, burn_uid=0, min_scored=10, guards=[formula]) == {0: 1.0}
+    w = compute_weights({1: "copier", 2: "real"}, main, burn_uid=0, min_scored=10, guards=[formula])
+    assert w == {2: 1.0}
+
+
+def test_guard_needs_enough_scores_too():
+    main, formula = SkillTracker(half_life=100), SkillTracker(half_life=100)
+    for _ in range(50):
+        main.update("a", 0.01)
+    for _ in range(5):
+        formula.update("a", 0.01)
+    assert compute_weights({1: "a"}, main, burn_uid=0, min_scored=10, guards=[formula]) == {0: 1.0}

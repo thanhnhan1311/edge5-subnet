@@ -31,6 +31,7 @@ HALF_LIFE_PREDICTIONS = _env("HALF_LIFE", 1440, int)       # one day of predicti
 MIN_SCORED = _env("MIN_SCORED", 1000, int)                 # about 17 hours before any weight
 WEIGHTS_EVERY_S = _env("WEIGHTS_EVERY_S", 3600, int)       # set weights hourly
 EDGE_Z = _env("EDGE_Z", 2.0, float)                        # pay only skill this many standard errors above 0
+FORMULA_GUARD = _env("FORMULA_GUARD", 1, int)              # 1: an edge must also beat the public formula
 
 # Baseline
 MARKET_MAX_AGE_S = _env("MARKET_MAX_AGE_S", 5.0, float)    # older quotes fall back to the formula
