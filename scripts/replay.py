@@ -7,7 +7,8 @@ Inputs (CSV):
 
 For every round and checkpoint (0, 60, 120, 180, 240 s after open) it computes the
 volatility formula and the market-implied probability, then scores simple miners by
-Brier skill against both. This produced the "Evidence" table in the proposal.
+Brier skill against both. Edge5 pays only skill against both, so the last column is the
+smaller of the two. This produced the "Evidence" table in the README.
 
   python scripts/replay.py data/ticks.csv.gz data/rounds.csv --out replay.json
 """
@@ -99,6 +100,8 @@ def main():
                     "skill_vs_formula_pct": round(float(skill(p, f, y)), 2),
                     "skill_vs_market_pct": round(float(skill(p, m, y)), 2)}
              for name, p in miners.items()}
+    for v in table.values():
+        v["edge5_pct"] = min(v["skill_vs_formula_pct"], v["skill_vs_market_pct"])
 
     positive = 0
     for _ in range(1000):
@@ -114,9 +117,11 @@ def main():
            "random_miners_with_positive_skill_of_1000": positive,
            "market_skill_vs_formula_by_checkpoint_pct": by_cp}
     print(json.dumps(out, indent=1))
-    print("\n| Miner | Brier | Skill vs formula | Skill vs market |\n|---|---|---|---|")
+    print("\n| Miner | Brier | Skill vs formula | Skill vs market | Edge5 score (worse of the two) |"
+          "\n|---|---|---|---|---|")
     for name, v in table.items():
-        print(f"| {name} | {v['brier']:.3f} | {v['skill_vs_formula_pct']:+.1f}% | {v['skill_vs_market_pct']:+.1f}% |")
+        print(f"| {name} | {v['brier']:.3f} | {v['skill_vs_formula_pct']:+.1f}% | "
+              f"{v['skill_vs_market_pct']:+.1f}% | {v['edge5_pct']:+.1f}% |")
     if a.out:
         with open(a.out, "w") as fh:
             json.dump(out, fh, indent=1)

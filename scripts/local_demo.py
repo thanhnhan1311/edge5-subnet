@@ -100,14 +100,15 @@ def main():
     rows = []
     if os.path.exists(db):
         con = sqlite3.connect(db)
-        rows = con.execute("SELECT uid, ema, edge, n, weight FROM skills "
+        rows = con.execute("SELECT uid, ema, skill_formula, edge, n, weight FROM skills "
                            "WHERE ts=(SELECT MAX(ts) FROM skills) ORDER BY ema DESC").fetchall()
         windows = con.execute("SELECT COUNT(*), SUM(voided) FROM windows").fetchone()
         print(f"\nWindows closed: {windows[0]} (voided: {windows[1] or 0})")
-    print(f"{'uid':>3}  {'miner':<10} {'skill':>10} {'edge':>10} {'scored':>7} {'weight':>7}")
-    for uid, ema, edge, n, w in rows:
-        edge_s = f"{edge:>10.5f}" if edge is not None else f"{'':>10}"
-        print(f"{uid:>3}  {names.get(uid, '?'):<10} {ema:>10.5f} {edge_s} {n:>7} {w:>7.3f}")
+    print(f"{'uid':>3}  {'miner':<10} {'vs market':>10} {'vs formula':>10} {'edge':>10} "
+          f"{'scored':>7} {'weight':>7}")
+    num = lambda x: f"{x:>10.5f}" if x is not None else f"{'':>10}"   # noqa: E731
+    for uid, ema, sf, edge, n, w in rows:
+        print(f"{uid:>3}  {names.get(uid, '?'):<10} {ema:>10.5f} {num(sf)} {num(edge)} {n:>7} {w:>7.3f}")
     wpath = os.path.join(state, "weights.json")
     if os.path.exists(wpath):
         print("Last weights set:", open(wpath).read().replace("\n", " "))
