@@ -38,9 +38,9 @@ Proposal: [docs/Edge5-proposal.pdf](docs/Edge5-proposal.pdf).
 | Answer | `{"p_up": 0.64}` within 2 seconds; late, missing or malformed answers count as 0.5; values clipped to [0.01, 0.99] |
 | Baseline | Market-implied P(up) at the deadline from Binance Prediction's 5-minute market; falls back to a volatility fair value `Φ(ln(S_t/S_open) / (σ·√(T−t)))` when the quote is stale (>5 s) or its Up and Down prices sit more than 10 cents from summing to 1 |
 | Ground truth | Median BTC spot across Binance, Coinbase, OKX and Kraken (needs 3 of 4); flat windows are voided |
-| Score | `s = (b − y)² − (p − y)²`, the Brier improvement over the baseline |
-| Skill | EMA of `s` per hotkey, half-life 1,440 predictions (one day), bias-corrected, with a standard error from an EMA of `s²` |
-| Weights | `max(0, skill − 2·SE)` over miners with ≥1,000 scored predictions, normalized; all weight to the burn uid when no miner's edge is clearly above zero |
+| Score | `s = (b − y)² − (p − y)²`, the Brier improvement over the baseline, and `s_f = (f − y)² − (p − y)²` against the formula `f` alone |
+| Skill | EMA of `s` and of `s_f` per hotkey, half-life 1,440 predictions (one day), bias-corrected, each with a standard error from an EMA of its square |
+| Weights | `edge = min(skill − 2·SE, skill_f − 2·SE_f)`: a miner must beat the market **and** the public formula. `max(0, edge)` over miners with ≥1,000 scored predictions against each, normalized; all weight to the burn uid when no miner's edge is clearly above zero |
 | Feed | Skill-weighted ensemble per checkpoint, published after its deadline: live for API-key holders, delayed one window for everyone else |
 
 ### Robustness
@@ -48,6 +48,7 @@ Proposal: [docs/Edge5-proposal.pdf](docs/Edge5-proposal.pdf).
 | Attack | Defense |
 | --- | --- |
 | Copy the market odds | Scores exactly zero by construction |
+| Copy the public formula (when the market is weaker than the formula) | Skill against the formula is zero by construction, and the edge is the smaller of the two, so it is not paid. Found live on testnet, see below |
 | Get paid for luck (a copier or formula miner drifting slightly positive) | Weight uses the lower bound `skill − 2·SE`. On the replay's formula-vs-market scores, 2·SE is about 0.004 at 1,700 predictions, far above the +0.0007 drift seen on testnet |
 | Sybil lottery (many hotkeys guessing extremes) | Brier punishes confident misses; weight needs 1,000+ predictions; in the replay, 0 of 1,000 random miners ended positive |
 | Copy other miners | Answers go only to validators; the ensemble is published after the deadline and is stale by the next checkpoint |
@@ -62,22 +63,47 @@ Proposal: [docs/Edge5-proposal.pdf](docs/Edge5-proposal.pdf).
 The scoring rule was replayed on 1,913 real 5-minute BTC rounds from Binance Prediction
 (November 28 to December 5, 2026; 9,398 checkpoint predictions).
 
-| Miner | Brier | Skill vs formula | Skill vs market (Edge5 baseline) |
-| --- | --- | --- | --- |
-| Market copier | 0.174 | +4.0% | 0.0% |
-| Blend: half formula, half market | 0.175 | +3.4% | −0.6% |
-| Formula only | 0.181 | 0.0% | −4.2% |
-| Momentum (formula ± 0.05 by 60 s return) | 0.182 | −0.5% | −4.7% |
-| Always 0.5 | 0.250 | −37.9% | −43.6% |
-| Random guesser | 0.329 | −81.5% | −89.0% |
+| Miner | Brier | Skill vs formula | Skill vs market | Edge5 score (worse of the two) |
+| --- | --- | --- | --- | --- |
+| Market copier | 0.174 | +4.0% | 0.0% | 0.0% |
+| Blend: half formula, half market | 0.175 | +3.4% | −0.6% | −0.6% |
+| Formula only | 0.181 | 0.0% | −4.2% | −4.2% |
+| Momentum (formula ± 0.05 by 60 s return) | 0.182 | −0.5% | −4.7% | −4.7% |
+| Always 0.5 | 0.250 | −37.9% | −43.6% | −43.6% |
+| Random guesser | 0.329 | −81.5% | −89.0% | −89.0% |
 
 Market odds beat the formula by 4%, rising to 13% at the 4-minute checkpoint, which is why
-the market, not the formula, is the baseline. Reproduce it:
+the market is the main baseline. The last column is what Edge5 pays on: no simple miner
+beats both references. Reproduce it:
 
 ```bash
 pip install -r requirements-dev.txt
 python scripts/replay.py data/ticks.csv.gz data/rounds.csv
 ```
+
+## Evidence: 18 days live on testnet (netuid 689)
+
+One validator and three reference miners, December 8 to 26, 2026: 5,185 scored windows
+(1 voided), 25,917 scored predictions per miner, 10 missed answers per miner.
+
+| Miner | Skill vs market | Skill vs formula | Paid under the market-only rule | Paid now |
+| --- | --- | --- | --- | --- |
+| uid 1, market copier | −0.0002 | −0.0087 | no | no |
+| uid 2, formula only | +0.0085 | ≈ 0 (copies it) | **yes, all of it** | no |
+| uid 3, random guesser | −0.1429 | −0.1514 | no | no |
+
+What testnet showed: from December 14 the Binance Prediction odds became a weaker
+forecaster than the plain volatility formula. The formula miner beat the market every day
+for 12 days (+0.010 to +0.022 Brier a day) and took all of the weight under the original
+market-only rule. It was not a data fault: stale quotes stayed at 2 to 5% of checkpoints
+before and after December 14. Its edge appears only at the 60 to 240 s checkpoints, when
+the market lags the spot price.
+
+That is a hole: the formula is public, so anyone could copy it and collect emissions for no
+new information. Edge5 now scores every answer against the formula as well and pays only
+the smaller of the two edges, so both copiers score zero and the emission is burned until
+a miner beats both. The "skill vs formula" column above uses the formula miner's own
+answers as the formula; the validator now records the formula at every checkpoint.
 
 ## Quick start: a whole network on your laptop (no chain, no internet)
 
@@ -202,6 +228,10 @@ pytest
   instead of `skill`. On testnet (December 9) the formula miner's skill drifted to
   +0.0007, inside the noise, and the old rule gave it all the weight. The validator
   rebuilds the new statistic from its SQLite history on first start, so no data is lost.
+- Added after the live testnet results: the edge must also clear the public formula
+  (`EDGE5_FORMULA_GUARD=1`, the default). The validator stores the formula at every
+  checkpoint and keeps a second skill per hotkey in `skills_formula.json`, rebuilt from
+  SQLite on first start (only checkpoints whose formula is known count).
 - The ground truth, score, skill half-life, 1,000-prediction eligibility, burn rule and
   feed match the proposal.
 
