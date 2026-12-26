@@ -110,12 +110,15 @@ def test_baseline_prefers_market_then_formula_then_none(tmp_path):
     oracle = FakeOracle({ws: 100.0, ws + 62: 100.1})
     quote = MarketQuote(p_up=0.66, ts=ws + 61.5, overround=0.01)
     v, _ = _validator(tmp_path, oracle, FakeOdds(quote))
-    assert v.baseline_at(ws, 100.0, ws + 62) == (0.66, "market")
+    b, src, f = v.baseline_at(ws, 100.0, ws + 62)
+    assert (b, src) == (0.66, "market") and f > 0.5          # the formula is kept alongside
     v.odds = FakeOdds(None)
-    b, src = v.baseline_at(ws, 100.0, ws + 62)
-    assert src == "formula" and b > 0.5
+    b, src, f2 = v.baseline_at(ws, 100.0, ws + 62)
+    assert src == "formula" and b > 0.5 and b == f2 == f
     v.oracle = FakeOracle({})
-    assert v.baseline_at(ws, 100.0, ws + 62) == (None, None)
+    assert v.baseline_at(ws, 100.0, ws + 62) == (None, None, None)
+    v.odds = FakeOdds(quote)                                  # odds but no prices: no formula
+    assert v.baseline_at(ws, 100.0, ws + 62) == (0.66, "market", None)
 
 
 def test_set_weights_burns_then_pays_skill(tmp_path):
@@ -159,3 +162,47 @@ def test_rebuild_tracker_replays_stored_scores(tmp_path):
     assert rebuild_tracker(rebuilt, store) == 80
     for hk in ("5A", "5B"):
         assert all(math.isclose(a, b, rel_tol=1e-12) for a, b in zip(rebuilt.stats(hk), live.stats(hk)))
+
+
+def test_rebuild_formula_tracker_uses_only_known_formula(tmp_path):
+    from neurons.validator import rebuild_tracker
+    from edge5.scoring import improvement
+    store = Store(str(tmp_path / "f.sqlite"))
+    ws = 1_000_000
+    store.add_checkpoint(ws, 0, 0.5, "formula", 0.5)              # old row: formula is the baseline
+    store.add_checkpoint(ws, 60, 0.6, "market", 0.6)              # old row: formula unknown
+    store.add_checkpoint(ws, 120, 0.7, "market", 0.7, 0.8)        # new row: formula stored
+    for c in (0, 60, 120):
+        store.add_predictions(ws, c, [(1, "5A", 0.9, True)])
+    store.add_window(ws, 100.0, 101.0, 1, False)
+    main, formula = SkillTracker(half_life=10**9), SkillTracker(half_life=10**9)
+    assert rebuild_tracker(main, store, formula) == 3
+    assert main.stats("5A")[2] == 3 and formula.stats("5A")[2] == 2
+    expect = (improvement(0.9, 0.5, 1) + improvement(0.9, 0.8, 1)) / 2
+    assert math.isclose(formula.stats("5A")[0], expect, rel_tol=1e-9)
+
+
+def test_formula_copier_is_not_paid_when_formula_beats_market(tmp_path):
+    """The live testnet case from 14 December on: the public formula beats the market odds.
+    A formula copier must not take the emission; a miner that beats both is paid."""
+    v, chain = _validator(tmp_path, FakeOracle({}), FakeOdds())
+    v.formula_tracker = SkillTracker(half_life=10)
+
+    async def go():
+        await v.refresh_neurons()
+        for _ in range(1200):
+            v.tracker.update("5A", 0.012)            # copies the formula: beats the market...
+            v.formula_tracker.update("5A", 0.0)      # ...but has nothing over the formula
+            v.tracker.update("5B", -0.001)           # copies the market
+            v.formula_tracker.update("5B", -0.013)
+        await v.set_weights()
+        assert chain.history[-1] == {0: 1.0}         # nobody beats both: burn
+        for _ in range(1200):
+            v.tracker.update("5B", 0.02)
+            v.formula_tracker.update("5B", 0.008)
+        await v.set_weights()
+        assert chain.history[-1] == {2: 1.0}
+        row = {r["uid"]: r for r in v.store.latest_skills()}[2]
+        assert row["skill_vs_formula"] > 0 and row["edge"] > 0
+
+    asyncio.run(go())

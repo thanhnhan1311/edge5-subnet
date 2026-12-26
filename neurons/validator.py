@@ -2,8 +2,9 @@
 """Edge5 validator.
 
 Every 5-minute UTC window it queries all miners at 5 checkpoints, records the market
-baseline at each deadline, scores every answer when the window closes, keeps a skill
-EMA per hotkey, sets weights hourly and serves the ensemble feed and dashboard.
+baseline and the public formula at each deadline, scores every answer against both when
+the window closes, keeps a skill EMA per hotkey and reference, sets weights hourly and
+serves the ensemble feed and dashboard.
 
 Testnet:
   python neurons/validator.py --network test --netuid <NETUID> \
@@ -28,8 +29,8 @@ from edge5.chain import BittensorChain, LocalChain, load_wallet  # noqa: E402
 from edge5.odds import BinancePredictionOdds, NullOdds, SyntheticOdds  # noqa: E402
 from edge5.oracle import PriceOracle, SyntheticOracle, SyntheticPricePath  # noqa: E402
 from edge5.protocol import PredictRequest, clip_p  # noqa: E402
-from edge5.scoring import (SkillTracker, choose_baseline, compute_weights, ensemble,  # noqa: E402
-                           formula_baseline, improvement)
+from edge5.scoring import (SkillTracker, choose_baseline, combined_edge,  # noqa: E402
+                           compute_weights, ensemble, formula_baseline, improvement)
 from edge5.storage import Store  # noqa: E402
 from edge5.transport import query_miner  # noqa: E402
 
@@ -42,24 +43,34 @@ async def sleep_until(ts: float) -> None:
         await asyncio.sleep(delay)
 
 
-def rebuild_tracker(tracker: SkillTracker, store: Store) -> int:
-    """Re-score every stored prediction, e.g. after the tracker gains a new statistic."""
+def rebuild_tracker(tracker: SkillTracker, store: Store,
+                    formula_tracker: SkillTracker | None = None) -> int:
+    """Re-score every stored prediction, e.g. after the tracker gains a new statistic.
+
+    The formula tracker only sees predictions whose checkpoint recorded the formula."""
     tracker.reset()
+    if formula_tracker is not None:
+        formula_tracker.reset()
     count = 0
-    for hk, p, b, y in store.scored_history():
+    for hk, p, b, f, y in store.scored_history():
         tracker.update(hk, improvement(p, b, y))
+        if formula_tracker is not None and f is not None:
+            formula_tracker.update(hk, improvement(p, f, y))
         count += 1
     tracker.save()
+    if formula_tracker is not None:
+        formula_tracker.save()
     log.info("rebuilt skill tracker from %d stored predictions", count)
     return count
 
 
 class Validator:
     def __init__(self, chain, wallet, oracle, odds, store: Store, tracker: SkillTracker,
-                 burn_uid: int | None = None):
+                 burn_uid: int | None = None, formula_tracker: SkillTracker | None = None):
         self.chain, self.wallet, self.oracle, self.odds = chain, wallet, oracle, odds
         self.burn_override = burn_uid
         self.store, self.tracker = store, tracker
+        self.formula_tracker = formula_tracker    # None: pay edge over the market alone
         self.neurons = []
         self.burn = 0
         self.weights: dict[int, float] = {}
@@ -84,9 +95,16 @@ class Validator:
             self.neurons = await self.chain.neurons()
             self.burn = (self.burn_override if self.burn_override is not None
                          else self.chain.burn_uid(self.neurons))
-            self.tracker.forget_missing(n.hotkey for n in self.neurons)
+            for t in self.trackers():
+                t.forget_missing(n.hotkey for n in self.neurons)
         except Exception as e:
             log.warning("metagraph refresh failed, keeping %d neurons: %s", len(self.neurons), e)
+
+    def trackers(self) -> list[SkillTracker]:
+        return [self.tracker] + self.guards()
+
+    def guards(self) -> list[SkillTracker]:
+        return [self.formula_tracker] if self.formula_tracker is not None else []
 
     def miners(self):
         me = self.chain.hotkey_ss58
@@ -94,12 +112,17 @@ class Validator:
 
     async def set_weights(self) -> None:
         uid_hotkeys = {n.uid: n.hotkey for n in self.neurons if n.hotkey != self.chain.hotkey_ss58}
-        weights = compute_weights(uid_hotkeys, self.tracker, self.burn)
+        weights = compute_weights(uid_hotkeys, self.tracker, self.burn, guards=self.guards())
         self.weights = {u: w for u, w in weights.items() if u != self.burn}
         rows = []
         for uid, hk in uid_hotkeys.items():
             mean, _se, n = self.tracker.stats(hk)       # bias-corrected skill
-            rows.append((uid, hk, mean if n else 0.0, n, weights.get(uid, 0.0), self.tracker.edge(hk)))
+            f_mean = None
+            if self.formula_tracker is not None:
+                fm, _fse, fn = self.formula_tracker.stats(hk)
+                f_mean = fm if fn else None
+            rows.append((uid, hk, mean if n else 0.0, n, weights.get(uid, 0.0),
+                         combined_edge(hk, self.tracker, self.guards()), f_mean))
         self.store.add_skills(rows)
         try:
             await self.chain.set_weights(weights)
@@ -115,19 +138,20 @@ class Validator:
 
     # ---- one window ----------------------------------------------------------------
     def baseline_at(self, ws: int, open_px: float, at_ts: float):
-        """(b, source) at at_ts, or (None, None) when neither odds nor prices are usable."""
+        """(b, source, formula) at at_ts; (None, None, None) when neither odds nor prices
+        are usable. formula is the public fair value, or None without prices."""
         s_now, sigma = self.oracle.price_at(at_ts), self.oracle.sigma(at_ts)
         quote = self.odds.quote_at(ws, at_ts)
         if s_now is not None and sigma is not None:
             f_b = formula_baseline(s_now, open_px, sigma, ws + config.WINDOW_S - at_ts)
         elif quote is None:
-            return None, None
+            return None, None, None
         else:
             f_b = None
         b, src = choose_baseline(quote, at_ts, f_b if f_b is not None else 0.5)
         if src == "formula" and f_b is None:
-            return None, None
-        return b, src
+            return None, None, None
+        return b, src, (clip_p(f_b) if f_b is not None else None)
 
     async def run_window(self, ws: int) -> None:
         await sleep_until(ws + 0.3)
@@ -135,7 +159,7 @@ class Validator:
         if open_px is None:
             log.warning("window %s skipped: no opening price", windows.iso(ws))
             return
-        scored: list[tuple[float, list]] = []   # (baseline, rows) per checkpoint
+        scored: list[tuple[float, float | None, list]] = []   # (baseline, formula, rows) per checkpoint
         for c, t_c in windows.checkpoint_times(ws):
             await sleep_until(t_c)
             miners = self.miners()
@@ -149,14 +173,14 @@ class Validator:
                 ok = p is not None
                 rows.append((n.uid, n.hotkey, clip_p(p) if ok else config.MISSING_P, ok))
             await sleep_until(dl + 0.3)
-            b, src = self.baseline_at(ws, open_px, dl)
+            b, src, f_b = self.baseline_at(ws, open_px, dl)
             if b is None:
                 log.warning("checkpoint %s+%ds unscored: no baseline", windows.iso(ws), c)
                 continue
             ens = ensemble({uid: p for uid, _, p, ok in rows if ok}, self.weights, b)
             self.store.add_predictions(ws, c, rows)
-            self.store.add_checkpoint(ws, c, b, src, ens)
-            scored.append((b, rows))
+            self.store.add_checkpoint(ws, c, b, src, ens, f_b)
+            scored.append((b, f_b, rows))
             log.info("%s +%3ds  miners=%d answered=%d  baseline=%.3f (%s)  ensemble=%.3f",
                      windows.iso(ws), c, len(rows), sum(r[3] for r in rows), b, src, ens)
 
@@ -167,10 +191,13 @@ class Validator:
             log.info("window %s voided (close=%s)", windows.iso(ws), close_px)
             return
         y = int(close_px > open_px)
-        for b, rows in scored:
+        for b, f_b, rows in scored:
             for _uid, hk, p, _ok in rows:
                 self.tracker.update(hk, improvement(p, b, y))
-        self.tracker.save()
+                if self.formula_tracker is not None and f_b is not None:
+                    self.formula_tracker.update(hk, improvement(p, f_b, y))
+        for t in self.trackers():
+            t.save()
         self.store.add_window(ws, open_px, close_px, y, False)
         log.info("window %s closed %s (%.2f -> %.2f)", windows.iso(ws), "UP" if y else "DOWN",
                  open_px, close_px)
@@ -207,7 +234,7 @@ def parse_args(argv=None):
     ap.add_argument("--venues", default="binance,coinbase,okx,kraken")
     ap.add_argument("--state-dir", default="./state")
     ap.add_argument("--burn-uid", type=int, default=None,
-                    help="uid that receives weight when no miner beats the market "
+                    help="uid that receives weight when no miner beats the market and the formula "
                          "(default: the subnet owner's uid)")
     ap.add_argument("--feed-port", type=int, default=8090, help="0 disables the feed server")
     ap.add_argument("--feed-keys", default=os.environ.get("EDGE5_FEED_KEYS", ""),
@@ -236,9 +263,17 @@ async def amain(args) -> None:
         odds = BinancePredictionOdds() if args.odds == "binance" else NullOdds()
     store = Store(os.path.join(args.state_dir, "edge5.sqlite"))
     tracker = SkillTracker(os.path.join(args.state_dir, "skills.json"))
+    formula_tracker = None
+    if config.FORMULA_GUARD:
+        f_path = os.path.join(args.state_dir, "skills_formula.json")
+        fresh = not os.path.exists(f_path)
+        formula_tracker = SkillTracker(f_path)
+        if fresh or formula_tracker.needs_rebuild:
+            rebuild_tracker(tracker, store, formula_tracker)
     if tracker.needs_rebuild:
-        rebuild_tracker(tracker, store)
-    v = Validator(chain, wallet, oracle, odds, store, tracker, burn_uid=args.burn_uid)
+        rebuild_tracker(tracker, store, formula_tracker)
+    v = Validator(chain, wallet, oracle, odds, store, tracker, burn_uid=args.burn_uid,
+                  formula_tracker=formula_tracker)
     tasks = [oracle.run(), odds.run(), v.run()]
     if args.feed_port:
         keys = {k.strip() for k in args.feed_keys.split(",") if k.strip()}
